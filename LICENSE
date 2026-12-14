@@ -1,0 +1,27 @@
+rx-websdr — Multi-band WebSDR server (RX888 / ka9q-radio)
+
+Copyright (c) 2026 rx-websdr project authors
+
+All rights reserved.
+
+The code in this repository is made available for informational,
+non-commercial and educational purposes. You are free to use, copy, modify
+and redistribute it for non-commercial amateur-radio (ham radio) and
+educational use, provided this copyright notice is preserved and the
+original author is credited.
+
+Commercial use — including, but not limited to, selling the software,
+providing it as a paid or subscription service, or using it in a commercial
+product — requires the prior written permission of the author.
+
+Third-party components included in this repository are NOT covered by this
+license and remain under their own terms (see README, section "Licenses and
+attribution"):
+  - pub/websdr-sound.js — PA3FWM / websdr.org, all rights reserved; use only
+    unmodified, through the original WebSDR software, for original WebSDR
+    clients;
+  - pub/jquery-3.1.1.min.js — jQuery, MIT License.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.

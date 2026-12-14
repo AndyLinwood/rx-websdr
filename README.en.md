@@ -490,7 +490,9 @@ and strives to honor their terms:
 - Everything else (the C server, `rx-base.js`, `rx-waterfall.js`, styles,
   markup) is original work of the rx-websdr project.
 
-Unless otherwise stated, the code in this repository is distributed under the
-project author's license (by default — all rights reserved, commercial use by
-agreement). There is no separate `LICENSE` file in the repository yet; we
-recommend adding one before a wider public release.
+Unless otherwise stated, the code in this repository is distributed under
+the license in the `LICENSE` file at the repository root (by default — all
+rights reserved; non-commercial use for amateur-radio and educational
+purposes is free with attribution; commercial use requires the author's
+agreement). Third-party components (`websdr-sound.js` by PA3FWM, jQuery,
+etc.) keep their own licenses — see "Licenses and attribution" above.
