@@ -99,6 +99,7 @@ int audio_fft_band_init(struct band *b)
     b->af_ready = 1;
     b->af_in_samples = 0;
     b->af_measured_sr = 0;
+    b->af_noise_psd = 0.0f;
     clock_gettime(CLOCK_MONOTONIC, &b->af_clock_t0);
     fprintf(stderr, "Band %s: audio FFT ready (fftlen=%d sr=%d rate=%d)\n",
             b->name, n, b->samplerate, 2 * AF_AUDIOLEN * b->samplerate / n);
@@ -179,6 +180,46 @@ static void audio_fft_fire(struct band *b)
 
 static void audio_fft_client_block(struct band *b, struct client *cli, int phase);
 
+/* Band-wide median bin power across 64 evenly-spaced bins of af_spec.
+ * Immune to single-station carriers and wideband QRN bursts (capped upward
+ * step); used via Parseval's theorem to anchor per-client AGC knee. */
+static void audio_fft_update_noise_psd(struct band *b)
+{
+    int n = b->af_fftlen;
+    if (n < 64 || !b->af_spec) return;
+
+    float samples[64];
+    int step = n / 64;
+    if (step < 1) step = 1;
+    int count = 0;
+    for (int i = 0; i < 64 && i * step < n; i++) {
+        float re = b->af_spec[2 * (i * step)];
+        float im = b->af_spec[2 * (i * step) + 1];
+        float pw = re * re + im * im;
+        int j = count++;
+        while (j > 0 && samples[j - 1] > pw) {
+            samples[j] = samples[j - 1];
+            j--;
+        }
+        samples[j] = pw;
+    }
+    if (count < 4) return;
+
+    /* For complex Gaussian noise, median(|X|^2) = ln(2) * E[|X|^2]. */
+    float est = samples[count / 2] / 0.69314718f;
+    if (est < 1e-12f) est = 1e-12f;
+
+    if (b->af_noise_psd <= 0.0f) {
+        b->af_noise_psd = est;
+    } else if (est < b->af_noise_psd) {
+        b->af_noise_psd = b->af_noise_psd * 0.90f + est * 0.10f;
+    } else {
+        /* Strictly cap upward step so wideband QRN bursts cannot poison floor */
+        float capped = (est > b->af_noise_psd * 1.5f) ? (b->af_noise_psd * 1.5f) : est;
+        b->af_noise_psd = b->af_noise_psd * 0.996f + capped * 0.004f;
+    }
+}
+
 static void audio_fft_spectrum(struct band *b, int phase)
 {
     int n = b->af_fftlen;
@@ -192,6 +233,8 @@ static void audio_fft_spectrum(struct band *b, int phase)
            (float *)b->af_out + (size_t)half * 2, (size_t)half * 2 * sizeof(float));
     memcpy(b->af_spec + (size_t)half * 2,
            (float *)b->af_out, (size_t)half * 2 * sizeof(float));
+
+    audio_fft_update_noise_psd(b);
 
     pthread_mutex_lock(&b->lock);
     for (int ai = 0; ai < MAX_CLIENTS; ai++) {
@@ -228,6 +271,7 @@ static void audio_fft_client_filter(struct client *cli)
             a->af_fbuf[i] = 1.0f;
         a->af_filter_lo_bin = lo_bin;
         a->af_filter_hi_bin = hi_bin;
+        a->af_fbuf_energy = (float)(2 * (a->af_half_size - 1));
         a->af_conv = 2;   /* neutral raw filter */
         return;
     }
@@ -249,6 +293,15 @@ static void audio_fft_client_filter(struct client *cli)
     }
     a->af_filter_lo_bin = lo_edge;
     a->af_filter_hi_bin = hi_bin;
+
+    {
+        float *filt = a->af_fbuf + 512;
+        float e = 0.0f;
+        for (int k = 1; k < filter_half; k++)
+            e += filt[k] * filt[k] + filt[-k] * filt[-k];
+        if (e < 1.0f) e = 1.0f;
+        a->af_fbuf_energy = e;
+    }
 
     /* conv_type for the adaptive codec (VertexSDR compute_passband_filter).
      * bit 0x10 = SSB sideband selection -> decoder adpcm_shift 12, else 14. */
@@ -305,6 +358,7 @@ void audio_fft_client_setup(struct client *cli)
          * its own (fast attack). (audio_reconfigure cleared npcm/pace.) */
         if (a->af_buf_band != b) {
             a->af_on = 0;
+            a->af_smeter_n = 0;
             a->af_conv = 0;
             a->c_header_counter = 0;
             a->c_conv_sent = -1;
@@ -365,6 +419,11 @@ void audio_fft_client_setup(struct client *cli)
 
     /* Fresh demod state with a new plan. */
     a->af_agc_gain = 0.0f;
+    a->af_agc_env = 0.0f;
+    a->af_agc_fast_env = 0.0f;
+    a->af_agc_prev_scale = 0.0f;
+    a->af_agc_hang_cnt = 0;
+    a->af_agc_spike_cnt = 0;
     a->af_am_dc = 0.0f;
     a->af_fm_prev_re = a->af_fm_prev_im = 0.0f;
     a->af_fm_prev2_re = a->af_fm_prev2_im = 0.0f;
@@ -382,6 +441,7 @@ void audio_fft_client_setup(struct client *cli)
     }
 
     /* Fresh adaptive-codec state (port of VertexSDR client state). */
+    a->af_smeter_n = 0;
     a->af_on = 0;
     a->af_conv = 0;
     a->c_block_size = 256;          /* matches the 0x82 init frame / audioformat 2 */
@@ -677,37 +737,137 @@ static void audio_fft_client_block(struct band *b, struct client *cli, int phase
     int out_samples = a->af_audiolen;
 
     /* AGC: 1/sqrt_power, fast attack / slow release (VertexSDR). */
-    float new_gain = (float)(1.0 / (a->af_agc_peak + 1e-30));
-    float old_gain = a->af_agc_gain;
-    a->af_agc_gain = new_gain;
-    if (new_gain > old_gain) {
-        new_gain = new_gain * 0.01f + old_gain * 0.99f;
-        a->af_agc_gain = new_gain;
+    /* Transceiver-style Dual-Envelope Hang-AGC (slow hang + fast -12 dB/16ms
+     * QRN transient catcher) with Parseval noise-floor knee, and pure linear
+     * manual RF gain (agc=off: zero feedback, zero soft limiter). */
+    float scale;
+
+    if (a->mode != 0 && a->mode != 1) {
+        /* FM discriminator output is already normalized to [-0.99, 0.99]. */
+        scale = 16000.0f;
+    } else {
+        int agc_mode = cli->agc_mode;
+        if (agc_mode == AGC_MODE_DEFAULT) agc_mode = AGC_MODE_MED;
+
+        if (agc_mode == AGC_MODE_OFF) {
+            /* Pure manual RF gain: fixed FFT-normalized scale, zero feedback,
+             * zero soft limiter. Full control via agcgain/rfgain (-60..+60 dB). */
+            float fft_norm = (b->af_fftlen > 0) ? (float)b->af_fftlen : 6144.0f;
+            float man_db = cli->agc_gain_db;
+            if (man_db < -60.0f) man_db = -60.0f;
+            if (man_db >  60.0f) man_db =  60.0f;
+            scale = (16.0f / fft_norm) * powf(10.0f, man_db / 20.0f);
+            a->af_agc_env = (a->af_agc_peak > 1e-12f) ? a->af_agc_peak : 1e-12f;
+            a->af_agc_fast_env = 0.0f;
+            a->af_agc_spike_cnt = 0;
+        } else {
+            float knee_db = cli->agc_knee_set ? cli->agc_knee_db : 12.0f;
+            if (knee_db < 0.0f) knee_db = 0.0f;
+            if (knee_db > 24.0f) knee_db = 24.0f;
+            float knee_lin = powf(10.0f, knee_db / 20.0f);
+
+            float fbuf_e = (a->af_fbuf_energy > 0.5f) ? a->af_fbuf_energy : 64.0f;
+            float noise_psd = (b->af_noise_psd > 1e-12f) ? b->af_noise_psd : 0.0f;
+            float noise_peak = (noise_psd > 0.0f)
+                ? sqrtf((float)(2 * a->af_half_size) * fbuf_e * noise_psd)
+                : 0.0f;
+            if (a->mode == 1) noise_peak *= 2.5f;
+            float floor_ref = noise_peak * knee_lin;
+
+            float peak = a->af_agc_peak;
+            if (peak < 1e-12f) peak = 1e-12f;
+
+            /* Sample peak inside block for clean linear QRN catch (no tanh splatter) */
+            float s_peak = 0.0f;
+            for (int s = 0; s < out_samples; s++) {
+                float av = fabsf(out[s]);
+                if (av > s_peak) s_peak = av;
+            }
+            float fast_target = s_peak * (32000.0f / 28000.0f);
+            if (peak > fast_target) fast_target = peak;
+
+            /* Fast transient envelope: instant attack, -12 dB / 16ms release */
+            if (fast_target > a->af_agc_fast_env) {
+                a->af_agc_fast_env = fast_target;
+            } else {
+                float decayed = a->af_agc_fast_env * 0.25f;
+                a->af_agc_fast_env = (decayed > peak) ? decayed : peak;
+            }
+
+            float hang_ms, decay_ms, att_alpha;
+            if (agc_mode == AGC_MODE_FAST) {
+                hang_ms = 80.0f;  decay_ms = 180.0f;  att_alpha = 0.70f;
+            } else if (agc_mode == AGC_MODE_SLOW) {
+                hang_ms = 700.0f; decay_ms = 1200.0f; att_alpha = 0.55f;
+            } else {
+                hang_ms = 320.0f; decay_ms = 480.0f;  att_alpha = 0.60f;
+            }
+
+            float dt_blk = (a->af_rate > 0)
+                ? ((float)out_samples / (float)a->af_rate)
+                : 0.016f;
+            int hang_blocks = (int)lroundf((hang_ms * 0.001f) / dt_blk);
+            float decay_alpha = 1.0f - expf(-dt_blk / (decay_ms * 0.001f));
+
+            if (a->af_agc_env <= 0.0f)
+                a->af_agc_env = (floor_ref > peak) ? floor_ref : peak;
+
+            /* Slow Hang-AGC with 2-block (32 ms) QRN spike discriminator */
+            if (peak > a->af_agc_env * 3.5f) {
+                a->af_agc_spike_cnt++;
+                if (a->af_agc_spike_cnt > 2) {
+                    /* Sustained strong signal (>32 ms): engage normal attack + hang */
+                    a->af_agc_env += att_alpha * (peak - a->af_agc_env);
+                    a->af_agc_hang_cnt = hang_blocks;
+                }
+            } else {
+                a->af_agc_spike_cnt = 0;
+                if (peak > a->af_agc_env) {
+                    a->af_agc_env += att_alpha * (peak - a->af_agc_env);
+                    a->af_agc_hang_cnt = hang_blocks;
+                } else if (a->af_agc_hang_cnt > 0) {
+                    a->af_agc_hang_cnt--;
+                } else {
+                    a->af_agc_env += decay_alpha * (peak - a->af_agc_env);
+                }
+            }
+
+            float eff_env = a->af_agc_env;
+            if (a->af_agc_fast_env > eff_env) eff_env = a->af_agc_fast_env;
+            if (floor_ref > eff_env) eff_env = floor_ref;
+            if (eff_env < 1e-12f) eff_env = 1e-12f;
+            scale = 32000.0f / eff_env;
+        }
+        a->af_agc_gain = scale / 32000.0f;
     }
-    float scale = new_gain * 32000.0f;
+
+    float prev_scale = (a->af_agc_prev_scale > 0.0f) ? a->af_agc_prev_scale : scale;
+    float inv_n = (out_samples > 0) ? (1.0f / (float)out_samples) : 1.0f;
 
 #if AUDIO_USE_CODEC
-    /* Adaptive codec path: buffer PRE-SCALED float samples into af_obuf (a
-     * contiguous queue consumed one block at a time by the pacer/acdc path).
-     * Scale (AGC) is baked in here so the whole buffered stream is homogeneous;
-     * audio_flush_pcm then encodes blocks with scale=1.0. The codec predictor
-     * needs the full contiguous 8000/s stream — pacing only delays frame
-     * EMISSION, never drops samples, so continuity is preserved. */
     if (a->af_on + out_samples <= AUDIO_BUFSZ) {
-        for (int s = 0; s < out_samples; s++)
-            a->af_obuf[a->af_on + s] = out[s] * scale;
+        for (int s = 0; s < out_samples; s++) {
+            float g = prev_scale + (scale - prev_scale) * ((float)s * inv_n);
+            float v = out[s] * g;
+            if (v > 32767.0f) v = 32767.0f;
+            else if (v < -32768.0f) v = -32768.0f;
+            a->af_obuf[a->af_on + s] = v;
+        }
         a->af_on += out_samples;
+        if (a->af_smeter_n < (AUDIO_BUFSZ / 128))
+            a->af_smeter_q[a->af_smeter_n++] = (int16_t)audio_compute_smeter(cli);
     }
 #else
-    /* int16 PCM into the shared buffer, drained by audio_flush_pcm (codebook
-     * 0x80 path). */
     for (int s = 0; s < out_samples && a->npcm < AUDIO_BUFSZ; s++) {
-        int32_t outv = (int32_t)(out[s] * scale + 32768.5) - 32768;
+        float g = prev_scale + (scale - prev_scale) * ((float)s * inv_n);
+        float v = out[s] * g;
+        int32_t outv = (int32_t)(v + 32768.5f) - 32768;
         if (outv < -32768) outv = -32768;
         if (outv > 32767) outv = 32767;
         a->pcm[a->npcm++] = (short)outv;
     }
 #endif
+    a->af_agc_prev_scale = scale;
     pthread_mutex_unlock(&cli->audio_mutex);
 }
 

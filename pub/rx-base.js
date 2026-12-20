@@ -43,6 +43,11 @@ var SQL_NOISE_FLOOR = 1700;    // шумовой пол в единицах smet
                                // бэнде, поэтому порог можно считать от константы, а не от
                                // медленно дрейфующего клиентского smetermin.
 
+// ---- Серверная АРУ (AGC: off/fast/med/slow + ручной RF Gain / Knee) ----
+var agc_mode = 'med';   // 'off' | 'fast' | 'med' | 'slow'
+var agc_gain = 0;       // ручной RF Gain (-60..+60 дБ) при agc_mode == 'off'
+var agc_knee = 12;      // порог шумового пола (0..24 дБ) при включённой АРУ
+
 
 // ---- что видит пользователь ----
 var Views={ allbands:0, othersslow:1, oneband:2, blind:3 };
@@ -453,6 +458,84 @@ function setctcss(a)
    soundapplet.setparam("ctcss="+a);
 }
 
+// ---- Серверная АРУ (OFF / FAST / MED / SLOW, RF Gain, Knee) ----
+function agc_update_ui()
+{
+   var modes = ['off', 'fast', 'med', 'slow'];
+   for (var i = 0; i < modes.length; i++) {
+      var b = document.getElementById('btn-agc-' + modes[i]);
+      if (b) {
+         if (modes[i] === agc_mode) b.classList.add('btn-selected');
+         else b.classList.remove('btn-selected');
+      }
+   }
+   var gm = document.getElementById('agcgainmask');
+   var km = document.getElementById('agckneemask');
+   if (gm) {
+      if (agc_mode === 'off') gm.classList.remove('hiddencontrol');
+      else gm.classList.add('hiddencontrol');
+   }
+   if (km) {
+      if (agc_mode === 'off') km.classList.add('hiddencontrol');
+      else km.classList.remove('hiddencontrol');
+   }
+   var gs = document.getElementById('agcgainslider');
+   if (gs) gs.value = agc_gain;
+   var gdb = document.getElementById('agcgaindb');
+   if (gdb) gdb.textContent = (agc_gain > 0 ? '+' : '') + agc_gain + ' dB';
+
+   var ks = document.getElementById('agckneeslider');
+   if (ks) ks.value = agc_knee;
+   var kdb = document.getElementById('agckneedb');
+   if (kdb) kdb.textContent = agc_knee + ' dB';
+}
+
+function send_agc_to_server()
+{
+   if (!soundapplet) return;
+   try {
+      soundapplet.setparam("agc=" + agc_mode + "&agcgain=" + agc_gain + "&agcknee=" + agc_knee);
+   } catch (e) {}
+}
+
+function set_agc_mode(m)
+{
+   m = String(m || 'med').toLowerCase();
+   if (m !== 'off' && m !== 'fast' && m !== 'med' && m !== 'slow') m = 'med';
+   agc_mode = m;
+   agc_update_ui();
+   send_agc_to_server();
+   settings_store();
+}
+
+function set_agc_gain(val)
+{
+   var g = parseInt(val, 10);
+   if (isNaN(g)) g = 0;
+   if (g < -60) g = -60;
+   if (g > 60) g = 60;
+   agc_gain = g;
+   var gdb = document.getElementById('agcgaindb');
+   if (gdb) gdb.textContent = (g > 0 ? '+' : '') + g + ' dB';
+   if (soundapplet) {
+      try { soundapplet.setparam("agcgain=" + agc_gain); } catch (e) {}
+   }
+}
+
+function set_agc_knee(val)
+{
+   var k = parseInt(val, 10);
+   if (isNaN(k)) k = 12;
+   if (k < 0) k = 0;
+   if (k > 24) k = 24;
+   agc_knee = k;
+   var kdb = document.getElementById('agckneedb');
+   if (kdb) kdb.textContent = k + ' dB';
+   if (soundapplet) {
+      try { soundapplet.setparam("agcknee=" + agc_knee); } catch (e) {}
+   }
+}
+
 // DNR MOD — шумоподавление (noise reduction)
 function setnoise(a)
 {
@@ -656,6 +739,9 @@ function settings_store()
    s.hidedx=hidedx;
    s.squelch_enabled = document.getElementById('gainlevelcheckbox').checked;
    s.squelch_threshold = document.getElementById('manualgain').value;
+   s.agc_mode = agc_mode;
+   s.agc_gain = agc_gain;
+   s.agc_knee = agc_knee;
    s.waterfallheight=waterheight;
    s.background=document.getElementById('background_toggle').checked
    s.divRingOpacity=divRing.style.opacity
@@ -670,6 +756,7 @@ function settings_recall()
 	   document.viewform.allowkeys.checked = true;
 	   document.getElementById('background_toggle').checked = true;
 	   background_load();
+	   agc_update_ui();
 	   return;
 	  }
    document.viewform.allowkeys.checked = true;
@@ -708,6 +795,11 @@ function settings_recall()
        document.getElementById('manualgain').value = s.squelch_threshold;
        update_squelch_threshold(s.squelch_threshold);
    }
+   if (s.agc_mode === 'off' || s.agc_mode === 'fast' || s.agc_mode === 'med' || s.agc_mode === 'slow')
+       agc_mode = s.agc_mode;
+   if (typeof s.agc_gain === 'number' && !isNaN(s.agc_gain)) agc_gain = s.agc_gain;
+   if (typeof s.agc_knee === 'number' && !isNaN(s.agc_knee)) agc_knee = s.agc_knee;
+   agc_update_ui();
    var i;
    for (i=0;i<c.length;i++)
       if (c[i].value-waterheight>=0) {
@@ -2050,6 +2142,7 @@ function soundappletstarted2()
         }
     };
    try { setautonotch(document.getElementById('autonotchcheckbox').checked) } catch(e){};
+   try { send_agc_to_server(); } catch(e){};
 
    test_serverbusy();
 }

@@ -319,6 +319,7 @@ void audio_flush_pcm(struct client *cli) {
         uint8_t sil = 0x84;
         client_enqueue(cli, &sil, 1);
         a->af_on = 0;
+        a->af_smeter_n = 0;
         /* 0x84 resets the CLIENT codec decoder predictor, so the server's
          * codec ENCODER predictor must be zeroed too. Leaving it frozen makes
          * encoder/decoder predictor state diverge on unmute: the decoder then
@@ -362,6 +363,7 @@ void audio_flush_pcm(struct client *cli) {
         uint8_t sil = 0x84;
         client_enqueue(cli, &sil, 1);
         a->af_on = 0;
+        a->af_smeter_n = 0;
         a->pace_budget = 0;
     }
 
@@ -376,7 +378,17 @@ void audio_flush_pcm(struct client *cli) {
      * client's 125 ms cushion absorbs the bursty-but-bounded delivery. */
     while (a->pace_budget >= a->af_audiolen
            && a->af_on >= a->af_audiolen) {
-        audio_codec_send(cli, 1.0f, audio_compute_smeter(cli));
+        int sm;
+        if (a->af_smeter_n > 0) {
+            sm = (int)a->af_smeter_q[0];
+            a->af_smeter_n--;
+            if (a->af_smeter_n > 0)
+                memmove(a->af_smeter_q, a->af_smeter_q + 1,
+                        (size_t)a->af_smeter_n * sizeof(a->af_smeter_q[0]));
+        } else {
+            sm = audio_compute_smeter(cli);
+        }
+        audio_codec_send(cli, 1.0f, sm);
         a->pace_budget -= (double)a->af_audiolen;
     }
     if (a->pace_budget < 0) a->pace_budget = 0;
