@@ -15,7 +15,7 @@ if (location.port === '8091') { location.replace('https://websdr.srr-76.ru/'); }
 
 <script src="tmp/bandinfo.js" type="text/javascript"></script>
 <script src="jquery-3.1.1.min.js"></script>
-<script src="rx-base.js?v=rec12" type="text/javascript"></script>
+<script src="rx-base.js?v=agc1" type="text/javascript"></script>
 
     <link rel="stylesheet" href="rx-websdr.css?v=rec7">
 </head>
@@ -499,6 +499,29 @@ if (location.port === '8091') { location.replace('https://websdr.srr-76.ru/'); }
                     <input type="checkbox" class="sw-toggle" id="hiboostcheckbox" onclick="sethboost(this.checked?1:0);">
                 </div>
 		<br />
+                <hr style="border-color:var(--border-color); margin:8px 0;">
+
+                <!-- Серверная АРУ (AGC: OFF/FAST/MED/SLOW + RF Gain / Knee) -->
+                <div class="row-item" style="margin-bottom: 5px;">
+                    <span style="font-weight:bold;">AGC:</span>
+                    <div class="btn-group" style="gap: 3px;">
+                        <button type="button" id="btn-agc-off"  onclick="set_agc_mode('off');">OFF</button>
+                        <button type="button" id="btn-agc-fast" onclick="set_agc_mode('fast');">FAST</button>
+                        <button type="button" id="btn-agc-med"  onclick="set_agc_mode('med');" class="btn-selected">MED</button>
+                        <button type="button" id="btn-agc-slow" onclick="set_agc_mode('slow');">SLOW</button>
+                    </div>
+                </div>
+                <div id="agcgainmask" class="row-item hiddencontrol" style="margin-top:4px;">
+                    <span>RF Gain:</span>
+                    <input type="range" id="agcgainslider" min="-60" max="60" step="1" value="0" style="width:110px; accent-color: var(--neon-blue);" oninput="set_agc_gain(this.value);" onchange="settings_store();">
+                    <span id="agcgaindb" style="min-width:44px; text-align:right; color:#fff;">0 dB</span>
+                </div>
+                <div id="agckneemask" class="row-item" style="margin-top:4px;">
+                    <span title="Запас, на который шум эфира остаётся тише полезного сигнала">AGC Knee:</span>
+                    <input type="range" id="agckneeslider" min="0" max="24" step="1" value="12" style="width:110px; accent-color: var(--neon-blue);" oninput="set_agc_knee(this.value);" onchange="settings_store();">
+                    <span id="agckneedb" style="min-width:44px; text-align:right; color:#fff;">12 dB</span>
+                </div>
+
                 <hr style="border-color:var(--border-color); margin:8px 0;">
 
                 <!-- Squelch на своей строке + порог -->

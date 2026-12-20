@@ -60,6 +60,13 @@ struct zoom_fft_state {
  * Requires AUDIO_USE_FFT=1. */
 #define AUDIO_USE_CODEC 1
 
+/* Per-client server AGC mode (0 = unset/calloc default -> behaves as MED). */
+#define AGC_MODE_DEFAULT 0
+#define AGC_MODE_FAST    1
+#define AGC_MODE_MED     2
+#define AGC_MODE_SLOW    3
+#define AGC_MODE_OFF     4
+
 struct client;
 
 /* Диапазонная кнопка-ссылка (cfg "buttonlink <метка>|<URL>"): дополнительная
@@ -128,6 +135,7 @@ struct band {
     long   af_in_samples;   /* int16 IQ pairs consumed since window start */
     struct timespec af_clock_t0;  /* window start (wall clock) */
     int    af_measured_sr;  /* measured input complex samples/sec */
+    float  af_noise_psd;    /* band-wide median FFT bin power (EMA) for AGC knee */
 #endif
 };
 
@@ -228,6 +236,12 @@ struct audio_state {
     float af_fbuf[1024];     /* passband table product (filter_table.h) */
     float af_agc_gain;
     float af_agc_peak;       /* per-block RMS/env level for AGC 1/√power */
+    float af_fbuf_energy;    /* sum(|af_fbuf|^2) for Parseval noise-floor scaling */
+    float af_agc_env;        /* slow main Hang-AGC envelope */
+    float af_agc_fast_env;   /* fast transient envelope (zero hang, -12 dB/16ms) */
+    float af_agc_prev_scale; /* previous block scale for click-free per-sample ramp */
+    int   af_agc_hang_cnt;   /* remaining hang blocks (16 ms per block) */
+    int   af_agc_spike_cnt;  /* consecutive >3.5x spike blocks (QRN discriminator) */
     float af_am_dc;
     float af_fm_prev_re, af_fm_prev_im;
     float af_fm_prev2_re, af_fm_prev2_im;
@@ -254,6 +268,8 @@ struct audio_state {
      * the pacer drains it in 128-blocks through audio_codec_encode(). */
     float af_obuf[AUDIO_BUFSZ];
     int af_on;               /* valid samples in af_obuf */
+    int16_t af_smeter_q[AUDIO_BUFSZ / 128]; /* per-block S-meter aligned with af_obuf */
+    int   af_smeter_n;       /* queued S-meter entries */
     int af_conv;             /* conv_type for this filter (adpcm_shift = &0x10 ? 12 : 14) */
     int c_smeter;              /* latest smeter value handed to the codec */
     int c_block_size;        /* Ot (0x82); 256 matches the init frame for audioformat 2 */
@@ -292,6 +308,10 @@ struct client {
     struct audio_state audio;
     bool audio_stream;
     bool ctcss_enabled;      /* client CTCSS notch on/off (from ~~param ctcss=1/0) */
+    int   agc_mode;          /* AGC_MODE_DEFAULT(MED) / FAST / MED / SLOW / OFF */
+    float agc_gain_db;       /* manual RF gain in dB when agc_mode == AGC_MODE_OFF (-60..+60) */
+    float agc_knee_db;       /* noise-floor headroom in dB (0..24); default 12 dB when !agc_knee_set */
+    bool  agc_knee_set;      /* true once client explicitly configured agcknee= */
     /* Serializes access to `audio` (and the audio FIR state) between the
      * per-band DSP thread (audio_process_iq / audio_flush_pcm, which run under
      * the band lock) and the lws service thread (audio_init/reconfigure on

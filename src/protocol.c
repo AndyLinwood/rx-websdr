@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <sys/stat.h>
 
@@ -193,6 +194,7 @@ static void handle_waterparam(struct client *cli, const char *params) {
 static void handle_soundparam(struct client *cli, const char *params) {
     char *freq_s = NULL, *band_s = NULL, *lo_s = NULL, *hi_s = NULL,
          *mode_s = NULL, *mute_s = NULL, *name_s = NULL, *ctcss_s = NULL;
+    char *agc_s = NULL, *agcgain_s = NULL, *agcknee_s = NULL;
     char *tmp = strdup(params);
     char *token = strtok(tmp, "&");
     while (token) {
@@ -212,6 +214,14 @@ static void handle_soundparam(struct client *cli, const char *params) {
             free(name_s); name_s = strdup(token + 5);
         } else if (strncmp(token, "ctcss=", 6) == 0) {
             free(ctcss_s); ctcss_s = strdup(token + 6);
+        } else if (strncmp(token, "agc=", 4) == 0) {
+            free(agc_s); agc_s = strdup(token + 4);
+        } else if (strncmp(token, "agcgain=", 8) == 0) {
+            free(agcgain_s); agcgain_s = strdup(token + 8);
+        } else if (strncmp(token, "rfgain=", 7) == 0) {
+            free(agcgain_s); agcgain_s = strdup(token + 7);
+        } else if (strncmp(token, "agcknee=", 8) == 0) {
+            free(agcknee_s); agcknee_s = strdup(token + 8);
         }
         token = strtok(NULL, "&");
     }
@@ -258,6 +268,38 @@ static void handle_soundparam(struct client *cli, const char *params) {
         fprintf(stderr, "[audio] client ctcss=%d\n", cli->ctcss_enabled ? 1 : 0);
     }
 
+    /* Server-side AGC mode / manual gain / noise-floor knee (may come alone). */
+    if (agc_s || agcgain_s || agcknee_s) {
+        pthread_mutex_lock(&cli->audio_mutex);
+        if (agc_s) {
+            if (strcasecmp(agc_s, "off") == 0 || strcmp(agc_s, "0") == 0)
+                cli->agc_mode = AGC_MODE_OFF;
+            else if (strcasecmp(agc_s, "fast") == 0 || strcmp(agc_s, "1") == 0)
+                cli->agc_mode = AGC_MODE_FAST;
+            else if (strcasecmp(agc_s, "med") == 0 || strcasecmp(agc_s, "medium") == 0 || strcmp(agc_s, "2") == 0)
+                cli->agc_mode = AGC_MODE_MED;
+            else if (strcasecmp(agc_s, "slow") == 0 || strcmp(agc_s, "3") == 0)
+                cli->agc_mode = AGC_MODE_SLOW;
+        }
+        if (agcgain_s) {
+            float g = (float)atof(agcgain_s);
+            if (g < -60.0f) g = -60.0f;
+            if (g >  60.0f) g =  60.0f;
+            cli->agc_gain_db = g;
+        }
+        if (agcknee_s) {
+            float k = (float)atof(agcknee_s);
+            if (k <  0.0f) k =  0.0f;
+            if (k > 24.0f) k = 24.0f;
+            cli->agc_knee_db = k;
+            cli->agc_knee_set = true;
+        }
+        pthread_mutex_unlock(&cli->audio_mutex);
+        fprintf(stderr, "[audio] client agc=%d gain=%.1f dB knee=%.1f dB\n",
+                cli->agc_mode, cli->agc_gain_db,
+                cli->agc_knee_set ? cli->agc_knee_db : 12.0f);
+    }
+
     if (band_s && g_config) {
         /* band addressed by numeric index (like waterfall), name fallback */
         int band_idx = -1;
@@ -299,6 +341,7 @@ static void handle_soundparam(struct client *cli, const char *params) {
 
     free(freq_s); free(band_s); free(lo_s); free(hi_s); free(mode_s);
     free(mute_s);
+    free(agc_s); free(agcgain_s); free(agcknee_s);
     free(ctcss_s);
     free(name_s);
     free(tmp);
