@@ -88,10 +88,21 @@ void audio_codec_send(struct client *cli, float scale, int smeter_raw)
         a->c_header_counter = 8;
     }
 
-    /* 0x81: audio rate (Hz). Emit once and re-emit whenever the MEASURED feed
-     * clock changed af_rate (first frame precedes the ~2s measurement window). */
-    if (!a->rate_sent || a->af_rate != a->c_last_rate) {
-        int audio_rate = a->af_rate;
+    /* 0x81: audio rate (Hz). Advertise the MEASURED feed rate once it is
+     * known (>0) and re-advertise when it changes (band switch). NEVER send
+     * rate=0: websdr-sound.js treats 0x81 rate=0 as "stop audio for good"
+     * (stopall; only a page reload revives it) — the original full-stop bug.
+     * af_rate is fixed at band-setup time and can be 0 before the ~2s
+     * measurement window, so fall back to the band's latest measured_sr to
+     * obtain a valid first rate; re-emission on change keeps the client's
+     * resampler on the true rate after a band switch (a stale rate lets the
+     * buffer drift -> periodic hiss / brief stops on non-8k bands). */
+    int audio_rate = a->af_rate;
+    if (audio_rate <= 0 && cli->band && cli->band->af_fftlen > 0
+        && cli->band->af_measured_sr > 0)
+        audio_rate = (int)(2.0 * a->af_audiolen * cli->band->af_measured_sr
+                           / cli->band->af_fftlen + 0.5);
+    if (audio_rate > 0 && (!a->rate_sent || audio_rate != a->c_last_rate)) {
         frame[fpos++] = 0x81;
         frame[fpos++] = (uint8_t)((audio_rate >> 8) & 0xFF);
         frame[fpos++] = (uint8_t)(audio_rate & 0xFF);
@@ -102,7 +113,7 @@ void audio_codec_send(struct client *cli, float scale, int smeter_raw)
         frame[fpos++] = (uint8_t)((bs >> 8) & 0xFF);
         frame[fpos++] = (uint8_t)(bs & 0xFF);
         a->rate_sent = 1;
-        a->c_last_rate = a->af_rate;
+        a->c_last_rate = audio_rate;
     }
 
     /* 0x83: conv type, only when it changes. */

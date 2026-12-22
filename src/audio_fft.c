@@ -692,8 +692,35 @@ static void audio_fft_client_block(struct band *b, struct client *cli, int phase
      * Scale (AGC) is baked in here so the whole buffered stream is homogeneous;
      * audio_flush_pcm then encodes blocks with scale=1.0. The codec predictor
      * needs the full contiguous 8000/s stream — pacing only delays frame
-     * EMISSION, never drops samples, so continuity is preserved. */
+     * EMISSION, never drops samples, so continuity is preserved.
+     *
+     * RATTLE-FIX (2026-12-22): previously the producer silently dropped the
+     * whole block whenever af_obuf was full. The predictor needs a contiguous
+     * stream, so a silent drop desynced the entropy/decoder predictor and
+     * built into an audible "rattle" (growled/Warbled audio) that only went
+     * away after a Mute toggle (which forces a 0x84 reset). Instead of
+     * dropping silently, overflow now issues the same explicit 0x84
+     * predictor reset the consumer's muting path uses — resync encoder and
+     * decoder at the reset point, exactly what the user's Mute fix replays.
+     * The stale/extra samples are discarded (af_on=0), so the pacer just
+     * sends a short reset frame and continues. */
     if (a->af_on + out_samples <= AUDIO_BUFSZ) {
+        for (int s = 0; s < out_samples; s++)
+            a->af_obuf[a->af_on + s] = out[s] * scale;
+        a->af_on += out_samples;
+    } else {
+        /* Buffer full: reset codec predictor AND the client decoder via an
+         * explicit 0x84 silent+reset frame, then drop the backlog. Never drop
+         * the block silently (that desynced the predictor and caused audible
+         * "rattle" that only a Mute toggle fixed). */
+        memset(a->pred_h, 0, sizeof(a->pred_h));
+        memset(a->pred_x, 0, sizeof(a->pred_x));
+        a->pred_accum = 0;
+        uint8_t sil = 0x84;
+        client_enqueue(cli, &sil, 1);
+        a->af_on = 0;
+        a->pace_budget = 0;
+        /* re-buffer this block so the stream restarts cleanly right here */
         for (int s = 0; s < out_samples; s++)
             a->af_obuf[a->af_on + s] = out[s] * scale;
         a->af_on += out_samples;
